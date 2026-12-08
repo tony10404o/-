@@ -13,6 +13,9 @@ TICC 活動行事曆 -> 永慶房屋活動 -> Discord 推播
 
 已通知過的活動會記在同資料夾的 seen_events.json，避免重複推播。
 活動日期有變動時，會視為新資訊再通知一次。
+
+另外，活動開始日期是「明天」（以台北時間計算）時，會再發一則提醒，
+每場活動只提醒一次。因此要每天定時執行，提醒才不會漏掉。
 """
 
 import argparse
@@ -21,7 +24,7 @@ import os
 import re
 import sys
 import time
-from datetime import date
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -48,9 +51,17 @@ HEADERS = {
 }
 
 
+TAIPEI = timezone(timedelta(hours=8))
+
+
+def today_tw():
+    """台北時間的今天（GitHub 的主機是 UTC，不能直接用 date.today()）。"""
+    return datetime.now(TAIPEI).date()
+
+
 def month_list(n):
     """回傳從本月起 n 個 (年, 月)。"""
-    today = date.today()
+    today = today_tw()
     y, m = today.year, today.month
     out = []
     for _ in range(n):
@@ -185,6 +196,17 @@ def send_discord(cfg, text):
     time.sleep(0.5)
 
 
+def remind_key(ev):
+    return f"remind:{ev['bid']}:{ev['dates'][0]}"
+
+
+def build_reminder(events):
+    lines = ["⏰ **明天有永慶房屋活動**"]
+    for ev in sorted(events, key=lambda e: e["title"]):
+        lines.append(f"• {format_dates(ev['dates'])}　{ev['title']}\n  <{ev['url']}>")
+    return "\n".join(lines)
+
+
 def load_seen():
     if STATE_FILE.exists():
         try:
@@ -223,21 +245,36 @@ def main():
     seen = load_seen()
     to_send = [ev for ev in events.values() if args.all or event_key(ev) not in seen]
 
-    print(f"共找到 {len(events)} 筆永慶活動，其中 {len(to_send)} 筆要推播")
+    tomorrow = (today_tw() + timedelta(days=1)).isoformat()
+    to_remind = [
+        ev for ev in events.values()
+        if ev["dates"][0] == tomorrow and (args.all or remind_key(ev) not in seen)
+    ]
+
+    print(f"共找到 {len(events)} 筆永慶活動，其中 {len(to_send)} 筆要推播新活動通知")
     for ev in sorted(to_send, key=lambda e: e["dates"][0]):
         print(f"  {format_dates(ev['dates'])}  {ev['title']}  {ev['url']}")
+    print(f"明天（{tomorrow}）開始的活動：{len(to_remind)} 筆要發提醒")
+    for ev in to_remind:
+        print(f"  {ev['title']}  {ev['url']}")
 
-    if args.dry_run or not to_send:
+    if args.dry_run or not (to_send or to_remind):
         return
     if not cfg:
         sys.exit(NO_CONFIG_MSG)
 
-    for chunk in build_messages(to_send):
-        send_discord(cfg, chunk)
+    if to_send:
+        for chunk in build_messages(to_send):
+            send_discord(cfg, chunk)
+        seen.update(event_key(ev) for ev in to_send)
+        save_seen(seen)  # 先存，萬一後面提醒失敗也不會重複發新活動通知
+        print("已推播新活動並記錄")
 
-    seen.update(event_key(ev) for ev in to_send)
-    save_seen(seen)
-    print("已推播並記錄")
+    if to_remind:
+        send_discord(cfg, build_reminder(to_remind))
+        seen.update(remind_key(ev) for ev in to_remind)
+        save_seen(seen)
+        print("已發送明日提醒並記錄")
 
 
 if __name__ == "__main__":
